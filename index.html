@@ -1,0 +1,331 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>P2P グループファイル共有</title>
+  <style>
+    body {
+      font-family: sans-serif;
+      background-color: #f0f2f5;
+      display: flex;
+      justify-content: center;
+      padding: 20px;
+      margin: 0;
+    }
+    .container {
+      background: #fff;
+      padding: 25px;
+      border-radius: 12px;
+      box-shadow: 0 4px 15px rgba(0,0,0,0.1);
+      width: 100%;
+      max-width: 500px;
+    }
+    h2 { margin-top: 0; text-align: center; color: #333; }
+    .box {
+      background: #f8f9fa;
+      padding: 15px;
+      border-radius: 8px;
+      margin-bottom: 15px;
+      border: 1px solid #e1e4e8;
+    }
+    input[type="text"] {
+      width: calc(100% - 22px);
+      padding: 10px;
+      margin-bottom: 10px;
+      border: 1px solid #ccc;
+      border-radius: 6px;
+      font-size: 15px;
+    }
+    button {
+      width: 100%;
+      padding: 12px;
+      background-color: #007bff;
+      color: white;
+      border: none;
+      border-radius: 6px;
+      font-size: 15px;
+      font-weight: bold;
+      cursor: pointer;
+    }
+    button:disabled { background-color: #ccc; cursor: not-allowed; }
+    button:hover:not(:disabled) { background-color: #0056b3; }
+    .status {
+      font-size: 14px;
+      margin-top: 10px;
+      font-weight: bold;
+      color: #666;
+    }
+    .log-area {
+      max-height: 300px;
+      overflow-y: auto;
+      border: 1px solid #ddd;
+      border-radius: 8px;
+      padding: 10px;
+      background: #fafafa;
+    }
+    .msg-item {
+      background: #fff;
+      padding: 10px;
+      border-radius: 6px;
+      margin-bottom: 8px;
+      border: 1px solid #eee;
+      font-size: 14px;
+    }
+    .msg-sender {
+      font-size: 12px;
+      color: #666;
+      margin-bottom: 4px;
+    }
+    .download-btn {
+      display: inline-block;
+      margin-top: 5px;
+      padding: 6px 12px;
+      background: #28a745;
+      color: #fff;
+      text-decoration: none;
+      border-radius: 4px;
+      font-size: 13px;
+    }
+  </style>
+</head>
+<body>
+
+<div class="container">
+  <h2>P2P グループ共有</h2>
+
+  <div class="box" id="joinBox">
+    <input type="text" id="userName" placeholder="あなたのニックネーム（例: 田中）">
+    <input type="text" id="roomName" placeholder="グループの合言葉（例: room123）">
+    <button id="joinBtn" disabled>ライブラリ準備中...</button>
+    <div class="status" id="status">通信ライブラリを読み込んでいます...</div>
+  </div>
+
+  <div class="box" id="shareBox" style="display: none;">
+    <div style="font-weight: bold; margin-bottom: 8px;">グループ全員にファイルを送信:</div>
+    <input type="file" id="fileInput" style="margin-bottom: 10px;">
+    <button id="sendBtn">全員に送る</button>
+  </div>
+
+  <div id="timelineBox" style="display: none;">
+    <div style="font-size: 14px; font-weight: bold; margin-bottom: 5px;">
+      共有履歴（参加人数: <span id="memberCount">1</span>人）
+    </div>
+    <div class="log-area" id="logArea"></div>
+  </div>
+</div>
+
+<script>
+  const joinBtn = document.getElementById('joinBtn');
+  const userNameInput = document.getElementById('userName');
+  const roomNameInput = document.getElementById('roomName');
+  const statusEl = document.getElementById('status');
+  const shareBox = document.getElementById('shareBox');
+  const timelineBox = document.getElementById('timelineBox');
+  const fileInput = document.getElementById('fileInput');
+  const sendBtn = document.getElementById('sendBtn');
+  const logArea = document.getElementById('logArea');
+  const memberCountEl = document.getElementById('memberCount');
+
+  let peer = null;
+  let isHost = false;
+  let hostConn = null;
+  let guestConns = [];
+  let myName = '';
+
+  // PeerJSを確実に読み込む（CDN自動フォールバック付き）
+  function loadPeerJS() {
+    const urls = [
+      'https://' + 'unpkg.com',
+      'https://' + 'cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js'
+    ];
+    let idx = 0;
+
+    function tryLoad() {
+      if (idx >= urls.length) {
+        statusEl.textContent = 'エラー: 通信ライブラリの読み込みに失敗しました。ネット接続やセキュリティ制限を確認してください。';
+        statusEl.style.color = 'red';
+        return;
+      }
+      const script = document.createElement('script');
+      script.src = urls[idx++];
+      script.onload = () => {
+        statusEl.textContent = '準備完了！合言葉を入力してください';
+        statusEl.style.color = '#28a745';
+        joinBtn.textContent = 'グループに参加する';
+        joinBtn.disabled = false;
+      };
+      script.onerror = tryLoad;
+      document.head.appendChild(script);
+    }
+    tryLoad();
+  }
+
+  loadPeerJS();
+
+  joinBtn.addEventListener('click', () => {
+    myName = userNameInput.value.trim() || 'ゲスト';
+    const room = roomNameInput.value.trim();
+    if (!room) return alert('グループの合言葉を入力してください');
+
+    joinBtn.disabled = true;
+    statusEl.style.color = '#007bff';
+    statusEl.textContent = 'サーバーに接続中...';
+
+    const safeRoomId = Array.from(new TextEncoder().encode(room))
+      .map(b => b.toString(16).padStart(2, '0')).join('');
+    const hostId = 'p2p-group-' + safeRoomId;
+
+    peer = new Peer(hostId);
+
+    peer.on('open', () => {
+      isHost = true;
+      enterRoom(`グループ「${room}」を作成しました（ホスト）`);
+
+      peer.on('connection', (conn) => {
+        guestConns.push(conn);
+        updateMemberCount();
+
+        conn.on('data', (data) => {
+          handleIncomingData(data);
+          broadcastFromHost(data, conn.peer);
+        });
+
+        conn.on('close', () => {
+          guestConns = guestConns.filter(c => c !== conn);
+          updateMemberCount();
+        });
+      });
+    });
+
+    peer.on('error', (err) => {
+      if (err.type === 'unavailable-id') {
+        peer.destroy();
+        joinAsGuest(hostId, room);
+      } else {
+        statusEl.textContent = '接続エラー: ' + err.type;
+        statusEl.style.color = 'red';
+        joinBtn.disabled = false;
+      }
+    });
+  });
+
+  function joinAsGuest(hostId, room) {
+    statusEl.textContent = 'ホストに接続中...';
+    peer = new Peer();
+    
+    peer.on('open', () => {
+      hostConn = peer.connect(hostId, { reliable: true });
+      
+      hostConn.on('open', () => {
+        isHost = false;
+        enterRoom(`グループ「${room}」に参加しました`);
+        hostConn.send({ type: 'system', text: `${myName} さんが参加しました` });
+      });
+
+      hostConn.on('data', (data) => {
+        handleIncomingData(data);
+      });
+
+      hostConn.on('close', () => {
+        alert('ホストが退出したためグループが終了しました');
+        location.reload();
+      });
+    });
+
+    peer.on('error', (err) => {
+      statusEl.textContent = '参加エラー: ' + err.type;
+      statusEl.style.color = 'red';
+      joinBtn.disabled = false;
+    });
+  }
+
+  function enterRoom(msg) {
+    statusEl.style.color = '#28a745';
+    statusEl.textContent = msg;
+    userNameInput.disabled = true;
+    roomNameInput.disabled = true;
+    shareBox.style.display = 'block';
+    timelineBox.style.display = 'block';
+    addSystemLog('ルームに入室しました');
+  }
+
+  function broadcastFromHost(data, excludePeerId = null) {
+    guestConns.forEach(conn => {
+      if (conn.open && conn.peer !== excludePeerId) {
+        conn.send(data);
+      }
+    });
+  }
+
+  function updateMemberCount() {
+    if (!isHost) return;
+    const count = guestConns.length + 1;
+    memberCountEl.textContent = count;
+    broadcastFromHost({ type: 'count', count: count });
+  }
+
+  sendBtn.addEventListener('click', () => {
+    const file = fileInput.files[0];
+    if (!file) return alert('ファイルを選択してください');
+
+    const payload = {
+      type: 'file',
+      sender: myName,
+      file: file,
+      fileName: file.name,
+      fileType: file.type
+    };
+
+    if (isHost) {
+      broadcastFromHost(payload);
+    } else if (hostConn && hostConn.open) {
+      hostConn.send(payload);
+    }
+
+    addFileLog(myName + '（自分）', file, file.name, file.type);
+    fileInput.value = '';
+  });
+
+  function handleIncomingData(data) {
+    if (data.type === 'file') {
+      addFileLog(data.sender, data.file, data.fileName, data.fileType);
+    } else if (data.type === 'system') {
+      addSystemLog(data.text);
+      if (isHost) updateMemberCount();
+    } else if (data.type === 'count') {
+      memberCountEl.textContent = data.count;
+    }
+  }
+
+  function addFileLog(sender, fileData, fileName, fileType) {
+    const blob = new Blob([fileData], { type: fileType });
+    const url = URL.createObjectURL(blob);
+
+    const item = document.createElement('div');
+    item.className = 'msg-item';
+    item.innerHTML = `
+      <div class="msg-sender">${escapeHtml(sender)}</div>
+      <div>📄 <strong>${escapeHtml(fileName)}</strong></div>
+      <a href="${url}" download="${escapeHtml(fileName)}" class="download-btn">ダウンロード</a>
+    `;
+    logArea.prepend(item);
+  }
+
+  function addSystemLog(text) {
+    const item = document.createElement('div');
+    item.style.fontSize = '12px';
+    item.style.color = '#888';
+    item.style.textAlign = 'center';
+    item.style.margin = '6px 0';
+    item.textContent = text;
+    logArea.prepend(item);
+  }
+
+  function escapeHtml(str) {
+    return str.replace(/[&<>"']/g, m => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[m]));
+  }
+</script>
+
+</body>
+</html>
